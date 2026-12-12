@@ -1,0 +1,74 @@
+name: Mac PLAY test
+
+# Checks a Fireout macOS build on real macOS before it is published (public repo: Mac runners are free here).
+# Installs the DMGs from a private draft release, swaps the launcher UI for the PLAY harness (compiled test jar, same
+# bundled Java and jars), presses PLAY and checks Minecraft reaches its main menu. Log and screenshots go back to
+# the draft release. Nothing is published.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Draft release holding Fireout-macOS-*.dmg, build-info-*.json and harness.jar"
+        required: true
+      scenarios:
+        description: "PLAY scenarios"
+        default: "vanilla:1.20.1 fireout fireout:26.3"
+
+permissions:
+  contents: write
+
+jobs:
+  play:
+    name: PLAY macOS ${{ matrix.arch }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REL: ${{ inputs.release }}
+    steps:
+      - name: Install the DMG
+        run: |
+          cd "$RUNNER_TEMP"; sw_vers; uname -m
+          gh release download "$REL" -p "Fireout-macOS-${{ matrix.arch }}.dmg" -p "build-info-${{ matrix.arch }}.json" -p harness.jar --repo "$GITHUB_REPOSITORY"
+          want=$(python3 -c "import json;print(json.load(open('build-info-${{ matrix.arch }}.json'))['sha256'])")
+          got=$(shasum -a 256 "Fireout-macOS-${{ matrix.arch }}.dmg" | cut -d' ' -f1)
+          echo "DMG sha256 $got"; [ "$want" = "$got" ] || { echo "DMG doesn't match its build info"; exit 1; }
+          MNT="$(mktemp -d)"; hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "Fireout-macOS-${{ matrix.arch }}.dmg"
+          cp -R "$MNT/Fireout Client.app" /Applications/; hdiutil detach "$MNT"
+          APP="/Applications/Fireout Client.app"; cp harness.jar "$APP/Contents/app/"
+          cfg=$(ls "$APP"/Contents/app/*.cfg | head -1)
+          perl -pi -e 's/^app\.mainclass=.*/app.mainclass=com.adlauncher.app.packaging.PackagePlayHarnessKt/; s/^app\.classpath=/app.classpath=\$APPDIR\/harness.jar\napp.classpath=/ if /^app\.classpath=/ && !$done++' "$cfg"
+          cat "$cfg"
+          codesign --force --deep -s - "$APP"
+
+      - name: Press PLAY
+        env:
+          FIREOUT_HOLD_DIR: ${{ runner.temp }}/hold
+        run: |
+          cd "$RUNNER_TEMP"; mkdir -p shots
+          "/Applications/Fireout Client.app/Contents/MacOS/Fireout Client" ${{ inputs.scenarios }} > play.log 2>&1 &
+          pid=$!; n=0
+          while kill -0 $pid 2>/dev/null; do
+            if [ -f hold/ready ]; then n=$((n+1)); sleep 15; screencapture -x "shots/play-${{ matrix.arch }}-$n.png" || true; touch hold/stop; sleep 5; fi
+            sleep 3
+          done
+          wait $pid && code=0 || code=$?
+          grep -E "^== PLAY|^   |PLAY (PASS|FAIL)|Exception|Error:" play.log | head -80
+          grep -q "PLAY FAIL\|harness error" play.log && code=1
+          grep -q "PLAY PASS" play.log || code=1
+          echo "exit $code"; exit $code
+
+      - name: Attach the log and screenshots to the draft release
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP"; cp play.log "play-${{ matrix.arch }}.log" 2>/dev/null || true
+          tail -200 play.log 2>/dev/null || true
+          gh release upload "$REL" play-${{ matrix.arch }}.log shots/*.png --clobber --repo "$GITHUB_REPOSITORY" || true
