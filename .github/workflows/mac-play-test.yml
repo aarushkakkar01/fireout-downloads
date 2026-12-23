@@ -13,6 +13,9 @@ on:
       scenarios:
         description: "PLAY scenarios"
         default: "vanilla:1.20.1 fireout fireout:26.3"
+      machines:
+        description: "Architectures and runners to test on (JSON)"
+        default: '[{"arch":"arm64","runner":"macos-15"},{"arch":"x64","runner":"macos-15-intel"}]'
 
 permissions:
   contents: write
@@ -24,11 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x64
-            runner: macos-15-intel
+        include: ${{ fromJSON(inputs.machines) }}
     runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}
